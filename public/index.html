@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>Лудо онлайн</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<script src="/socket.io/socket.io.js"></script>
+<style>
+  :root { --bg:#1b1f2a; --card:#262c3a; --text:#f2f4f8; --muted:#9aa3b5; --accent:#4f8cff; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, sans-serif; background:var(--bg); color:var(--text); min-height:100vh; display:flex; flex-direction:column; align-items:center; padding:12px; }
+  h1 { font-size:20px; margin:4px 0 12px; }
+  .panel { background:var(--card); border-radius:14px; padding:14px; width:100%; max-width:420px; margin-bottom:12px; }
+  input { width:100%; padding:12px; border-radius:10px; border:none; font-size:16px; margin-bottom:8px; background:#1e2330; color:var(--text); }
+  button { width:100%; padding:12px; border:none; border-radius:10px; font-size:16px; background:var(--accent); color:#fff; margin-top:4px; cursor:pointer; }
+  button:disabled { opacity:.4; }
+  #board { width:100%; max-width:420px; aspect-ratio:1; background:#fff; border-radius:14px; position:relative; }
+  .cell { position:absolute; width:5.2%; height:5.2%; border-radius:50%; border:1px solid #d8dde6; box-sizing:border-box; background:#fff; }
+  .piece { position:absolute; width:5%; height:5%; border-radius:50%; border:2px solid #222; box-sizing:border-box; cursor:pointer; transition:all .25s; }
+  .piece.clickable { box-shadow:0 0 0 3px #fff, 0 0 0 5px #333; }
+  .c-red { background:#e53935; } .c-green { background:#43a047; } .c-yellow { background:#fdd835; } .c-blue { background:#1e88e5; }
+  .dice { font-size:36px; text-align:center; margin:8px 0; min-height:48px; }
+  .status { text-align:center; color:var(--muted); font-size:14px; margin:6px 0; }
+  .players { display:flex; flex-wrap:wrap; gap:6px; justify-content:center; font-size:14px; }
+  .tag { padding:4px 10px; border-radius:20px; background:#1e2330; }
+  .code { font-size:24px; letter-spacing:4px; text-align:center; font-weight:bold; }
+</style>
+</head>
+<body>
+<h1>🎲 Лудо онлайн</h1>
+
+<div class="panel" id="lobby">
+  <input id="name" placeholder="Ваше имя" maxlength="20">
+  <button id="createBtn">Создать комнату</button>
+  <input id="code" placeholder="Код комнаты" maxlength="5" style="margin-top:10px;text-transform:uppercase">
+  <button id="joinBtn">Войти по коду</button>
+</div>
+
+<div class="panel" id="roomPanel" style="display:none">
+  <div class="status">Код для друзей:</div>
+  <div class="code" id="roomCode"></div>
+  <div class="players" id="players" style="margin:10px 0"></div>
+  <button id="startBtn" style="display:none">Начать игру</button>
+  <div class="status" id="waitMsg">Ждём игроков. Нужно минимум 2.</div>
+</div>
+
+<div class="panel" id="gamePanel" style="display:none">
+  <div class="players" id="gamePlayers"></div>
+  <div class="dice" id="dice">🎲</div>
+  <button id="rollBtn">Бросить кубик</button>
+  <div class="status" id="turnMsg"></div>
+</div>
+
+<div id="board"></div>
+
+<script>
+const tg = window.Telegram?.WebApp;
+tg?.ready(); tg?.expand();
+
+const socket = io();
+let myId = null, roomCode = null, myColor = null, state = null;
+
+// Карта 52 клеток общего круга в координатах сетки 15x15
+const MAP = [
+  [6,13],[6,12],[6,11],[6,10],[6,9],[5,8],[4,8],[3,8],[2,8],[1,8],[0,8],[0,7],[0,6],
+  [1,6],[2,6],[3,6],[4,6],[5,6],[6,5],[6,4],[6,3],[6,2],[6,1],[6,0],[7,0],[8,0],
+  [8,1],[8,2],[8,3],[8,4],[8,5],[9,6],[10,6],[11,6],[12,6],[13,6],[14,6],[14,7],[14,8],
+  [13,8],[12,8],[11,8],[10,8],[9,8],[8,9],[8,10],[8,11],[8,12],[8,13],[8,14],[7,14],[6,14]
+];
+// Домашние дорожки: 5 клеток на цвет перед финишем
+const HOME = {
+  red:    [[7,13],[7,12],[7,11],[7,10],[7,9]],
+  green:  [[1,7],[2,7],[3,7],[4,7],[5,7]],
+  yellow: [[7,1],[7,2],[7,3],[7,4],[7,5]],
+  blue:   [[13,7],[12,7],[11,7],[10,7],[9,7]],
+};
+const DONE = [7, 7];
+const YARD = {red:[1,1], green:[10,1], yellow:[10,10], blue:[1,10]};
+
+const board = document.getElementById("board");
+MAP.forEach(([x,y]) => {
+  const el = document.createElement("div");
+  el.className = "cell";
+  el.style.left = (x/15*100) + "%";
+  el.style.top = (y/15*100) + "%";
+  board.appendChild(el);
+});
+
+function pieceCoord(color, pos) {
+  if (pos === -1) return YARD[color];
+  if (pos >= 106) return DONE;
+  if (pos >= 100) return HOME[color][pos - 101] || DONE;
+  return MAP[pos];
+}
+
+function render() {
+  document.querySelectorAll(".piece").forEach(p => p.remove());
+  if (!state) return;
+  for (const color of Object.keys(state.pieces)) {
+    state.pieces[color].forEach((pos, idx) => {
+      const el = document.createElement("div");
+      el.className = "piece c-" + color;
+      const c = pieceCoord(color, pos);
+      el.style.left = (c[0]/15*100 + 1) + "%";
+      el.style.top = (c[1]/15*100 + 1) + "%";
+      const canMove = state.currentColor === myColor && color === myColor && state.dice !== null;
+      if (canMove) el.classList.add("clickable");
+      el.onclick = () => {
+        if (!canMove) return;
+        socket.emit("move", {code: roomCode, pieceIndex: idx}, res => {
+          if (res?.error) alert(res.error);
+        });
+      };
+      board.appendChild(el);
+    });
+  }
+  document.getElementById("dice").textContent = state.dice ? "🎲 " + state.dice : "🎲";
+  document.getElementById("rollBtn").disabled =
+    !(state.currentColor === myColor && state.dice === null && !state.winner);
+  const cur = state.players.find(p => p.color === state.currentColor);
+  const turnMsg = document.getElementById("turnMsg");
+  if (state.winner) {
+    const w = state.players.find(p => p.color === state.winner);
+    turnMsg.textContent = "🏆 Победил " + (w?.name || state.winner) + "!";
+  } else {
+    turnMsg.textContent = cur ? (cur.color === myColor ? "Ваш ход" : "Ходит " + cur.name) : "";
+  }
+  document.getElementById("gamePlayers").innerHTML =
+    state.players.map(p => `<span class="tag">${p.name}</span>`).join("");
+}
+
+socket.on("state", s => {
+  state = s;
+  if (s.started) {
+    document.getElementById("roomPanel").style.display = "none";
+    document.getElementById("gamePanel").style.display = "block";
+  } else {
+    document.getElementById("roomPanel").style.display = "block";
+    document.getElementById("gamePanel").style.display = "none";
+    document.getElementById("players").innerHTML =
+      s.players.map(p => `<span class="tag">${p.name}</span>`).join("");
+    const isHost = s.players[0]?.id === myId;
+    document.getElementById("startBtn").style.display = isHost ? "block" : "none";
+    document.getElementById("waitMsg").textContent =
+      s.players.length < 2 ? "Ждём игроков. Нужно минимум 2." : "Можно начинать!";
+  }
+  render();
+});
+
+socket.on("connect", () => { myId = socket.id; });
+
+function enterRoom(code, color) {
+  roomCode = code;
+  myColor = color;
+  document.getElementById("lobby").style.display = "none";
+  document.getElementById("roomCode").textContent = code;
+}
+
+document.getElementById("createBtn").onclick = () => {
+  const name = document.getElementById("name").value.trim() || "Игрок";
+  socket.emit("create", {name}, res => {
+    if (res?.error) return alert(res.error);
+    enterRoom(res.code, res.color);
+  });
+};
+document.getElementById("joinBtn").onclick = () => {
+  const name = document.getElementById("name").value.trim() || "Игрок";
+  const code = document.getElementById("code").value.trim().toUpperCase();
+  socket.emit("join", {code, name}, res => {
+    if (res?.error) return alert(res.error);
+    enterRoom(res.code, res.color);
+  });
+};
+document.getElementById("startBtn").onclick = () => {
+  socket.emit("start", {code: roomCode}, res => { if (res?.error) alert(res.error); });
+};
+document.getElementById("rollBtn").onclick = () => {
+  socket.emit("roll", {code: roomCode}, res => { if (res?.error) alert(res.error); });
+};
+</script>
+</body>
+</html>
